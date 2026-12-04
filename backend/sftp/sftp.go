@@ -50,12 +50,17 @@ const (
 	decayConstant           = 2           // bigger for slower decay, exponential
 	keepAliveInterval       = time.Minute // send keepalives every this long while running commands
 	maxHostKeys             = 16          // caps the number of host_keys entries
+	// maxLinkTargetSize is the largest symlink target accepted when
+	// translating a .rclonelink object, comfortably above any OS path
+	// limit
+	maxLinkTargetSize = 128 * 1024
 )
 
 var (
 	currentUser          = env.CurrentUser()
 	posixWinAbsPathRegex = regexp.MustCompile(`^/[a-zA-Z]\:($|/)`) // E.g. "/C:" or anything starting with "/C:/"
 	unixShellEscapeRegex = regexp.MustCompile("[^A-Za-z0-9_.,:/\\@\u0080-\uFFFFFFFF\n-]")
+	errLinkTargetTooLong = errors.New("symlink target is too long to be a path")
 )
 
 func init() {
@@ -326,6 +331,19 @@ omitted from directory listings. It is not a security control and does
 not prevent writes from following symlinks on the server - confining an
 SFTP account to a directory must be enforced server side (for example
 with a chroot jail or restricted permissions).`,
+			Advanced: true,
+		}, {
+			Name: "links",
+			Help: `Translate symlinks to/from regular files with a '` + fs.LinkSuffix + `' extension.
+
+A symlink is listed as a file named after the link with '` + fs.LinkSuffix + `'
+added, whose content is the link target, and writing such a file
+creates the symlink. This is the same translation the local backend
+does with -l/--links, which also turns it on here.
+
+SFTP has no way to set the modification time of a symlink, so a
+symlink created on the server keeps the time it was made.`,
+			Default:  false,
 			Advanced: true,
 		}, {
 			Name:     "subsystem",
@@ -665,6 +683,7 @@ type Options struct {
 	Xxh3sumCommand          string               `config:"xxh3sum_command"`
 	Xxh128sumCommand        string               `config:"xxh128sum_command"`
 	SkipLinks               bool                 `config:"skip_links"`
+	TranslateSymlinks       bool                 `config:"links"`
 	Subsystem               string               `config:"subsystem"`
 	ServerCommand           string               `config:"server_command"`
 	UseFstat                bool                 `config:"use_fstat"`
@@ -741,6 +760,8 @@ type Object struct {
 	blake3sum *string     // Cached BLAKE3 checksum
 	xxh3sum   *string     // Cached XXH3 checksum
 	xxh128sum *string     // Cached XXH128 checksum
+
+	translatedLink bool // Is this object a translated link
 }
 
 // conn encapsulates an ssh client and corresponding sftp client
@@ -1583,6 +1604,10 @@ func NewFsWithConnection(ctx context.Context, f *Fs, name string, root string, m
 	// Populate the Filesystem Object
 	f.name = name
 	f.opt = *opt
+	// Override --sftp-links with --links if set
+	if fs.GetConfig(ctx).Links {
+		f.opt.TranslateSymlinks = true
+	}
 	f.root = root
 	f.absRoot = f.opt.Enc.FromStandardPath(root)
 	f.shellRoot = f.absRoot
@@ -1762,15 +1787,25 @@ func (f *Fs) Precision() time.Duration {
 
 // NewObject creates a new remote sftp file object
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	o := &Object{
-		fs:     f,
-		remote: remote,
-	}
+	o := f.newObject(remote)
 	err := o.stat(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return o, nil
+}
+
+// newObject returns an Object for remote, which is a translated link
+// if links are being translated and it has the link suffix
+func (f *Fs) newObject(remote string) *Object {
+	o := &Object{
+		fs:     f,
+		remote: remote,
+	}
+	if f.opt.TranslateSymlinks && path.Base(remote) != fs.LinkSuffix {
+		o.translatedLink = strings.HasSuffix(remote, fs.LinkSuffix)
+	}
+	return o
 }
 
 // dirExists returns true,nil if the directory exists, false, nil if
@@ -1826,6 +1861,22 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	}
 	for _, info := range infos {
 		remote := path.Join(dir, f.opt.Enc.ToStandardName(info.Name()))
+		if f.opt.TranslateSymlinks && info.Mode()&os.ModeSymlink != 0 {
+			o := &Object{
+				fs:             f,
+				remote:         remote + fs.LinkSuffix,
+				translatedLink: true,
+			}
+			err = o.setLinkMetadata(ctx, info)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, fmt.Errorf("error reading symlink %q: %w", remote, err)
+			}
+			entries = append(entries, o)
+			continue
+		}
 		// If file is a symlink (not a regular file is the best cross platform test we can do), do a stat to
 		// pick up the size and type of the destination, instead of the size and type of the symlink.
 		if !info.Mode().IsRegular() && !info.IsDir() {
@@ -1864,10 +1915,7 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		return nil, fmt.Errorf("Put mkParentDir failed: %w", err)
 	}
 	// Temporary object under construction
-	o := &Object{
-		fs:     f,
-		remote: src.Remote(),
-	}
+	o := f.newObject(src.Remote())
 	err = o.Update(ctx, in, src, options...)
 	if err != nil {
 		return nil, err
@@ -1965,6 +2013,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		fs.Debugf(src, "Can't move - not same remote type")
 		return nil, fs.ErrorCantMove
 	}
+	dst := f.newObject(remote)
+	if srcObj.translatedLink != dst.translatedLink {
+		fs.Debugf(src, "Can't move - translated link to or from a regular file")
+		return nil, fs.ErrorCantMove
+	}
 	err := f.mkParentDir(ctx, remote)
 	if err != nil {
 		return nil, fmt.Errorf("Move mkParentDir failed: %w", err)
@@ -1973,7 +2026,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, fmt.Errorf("Move: %w", err)
 	}
-	srcPath, dstPath := srcObj.path(), f.remotePath(remote)
+	srcPath, dstPath := srcObj.path(), dst.path()
 	if _, ok := c.sftpClient.HasExtension("posix-rename@openssh.com"); ok {
 		err = c.sftpClient.PosixRename(srcPath, dstPath)
 	} else {
@@ -2003,6 +2056,10 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't copy - not same remote type")
+		return nil, fs.ErrorCantCopy
+	}
+	// Hardlinking a symlink doesn't behave the same on every server
+	if srcObj.translatedLink || f.newObject(remote).translatedLink {
 		return nil, fs.ErrorCantCopy
 	}
 	err := f.mkParentDir(ctx, remote)
@@ -2412,6 +2469,9 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 	if o.fs.opt.DisableHashCheck {
 		return "", nil
 	}
+	if o.translatedLink {
+		return o.linkHash(ctx, r)
+	}
 	_ = o.fs.Hashes()
 
 	var hashCmd string
@@ -2630,6 +2690,9 @@ func (o *Object) ModTime(ctx context.Context) time.Time {
 
 // path returns the native SFTP path of the object
 func (o *Object) path() string {
+	if o.translatedLink {
+		return o.fs.remotePath(strings.TrimSuffix(o.remote, fs.LinkSuffix))
+	}
 	return o.fs.remotePath(o.remote)
 }
 
@@ -2643,6 +2706,49 @@ func (o *Object) setMetadata(info os.FileInfo) {
 	o.modTime = info.Sys().(*sftp.FileStat).Mtime
 	o.size = info.Size()
 	o.mode = info.Mode()
+}
+
+// setLinkMetadata updates the info in a translated link from the
+// lstat result passed in. The size is that of the target, as servers
+// don't agree on the size they report for a symlink.
+func (o *Object) setLinkMetadata(ctx context.Context, info os.FileInfo) error {
+	target, err := o.fs.readLink(ctx, o.path())
+	if err != nil {
+		return err
+	}
+	o.setMetadata(info)
+	o.size = int64(len(target))
+	return nil
+}
+
+// readLink returns the target of the symlink at the native path given
+func (f *Fs) readLink(ctx context.Context, linkPath string) (string, error) {
+	c, err := f.getSftpConnection(ctx)
+	if err != nil {
+		return "", fmt.Errorf("readLink: %w", err)
+	}
+	target, err := c.sftpClient.ReadLink(linkPath)
+	f.putSftpConnection(&c, err)
+	return target, err
+}
+
+// linkHash returns the checksum of the target of a translated link,
+// which is its content. The hash commands can't be used as they
+// follow the link.
+func (o *Object) linkHash(ctx context.Context, r hash.Type) (string, error) {
+	if !o.fs.Hashes().Contains(r) {
+		return "", hash.ErrUnsupported
+	}
+	target, err := o.fs.readLink(ctx, o.path())
+	if err != nil {
+		return "", fmt.Errorf("failed to read symlink: %w", err)
+	}
+	hasher, err := hash.NewMultiHasherTypes(hash.NewHashSet(r))
+	if err != nil {
+		return "", err
+	}
+	_, _ = hasher.Write([]byte(target))
+	return hasher.SumString(r, false)
 }
 
 // statRemote stats the file or directory at the remote given
@@ -2662,6 +2768,9 @@ func (f *Fs) stat(ctx context.Context, remote string) (info os.FileInfo, err err
 
 // stat updates the info in the Object
 func (o *Object) stat(ctx context.Context) error {
+	if o.fs.opt.TranslateSymlinks {
+		return o.lstat(ctx)
+	}
 	info, err := o.fs.stat(ctx, o.remote)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -2676,11 +2785,41 @@ func (o *Object) stat(ctx context.Context) error {
 	return nil
 }
 
+// lstat updates the info in the Object without following a symlink
+// at its path, which is only found under its translated name
+func (o *Object) lstat(ctx context.Context) error {
+	c, err := o.fs.getSftpConnection(ctx)
+	if err != nil {
+		return fmt.Errorf("lstat: %w", err)
+	}
+	info, err := c.sftpClient.Lstat(o.path())
+	o.fs.putSftpConnection(&c, err)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fs.ErrorObjectNotFound
+		}
+		return fmt.Errorf("lstat failed: %w", err)
+	}
+	if info.IsDir() {
+		return fs.ErrorIsDir
+	}
+	isLink := info.Mode()&os.ModeSymlink != 0
+	if isLink != o.translatedLink {
+		return fs.ErrorObjectNotFound
+	}
+	if isLink {
+		return o.setLinkMetadata(ctx, info)
+	}
+	o.setMetadata(info)
+	return nil
+}
+
 // SetModTime sets the modification and access time to the specified time
 //
 // it also updates the info field
 func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
-	if !o.fs.opt.SetModTime {
+	// SFTP can only set the time of what a symlink points to
+	if !o.fs.opt.SetModTime || o.translatedLink {
 		return nil
 	}
 	c, err := o.fs.getSftpConnection(ctx)
@@ -2701,7 +2840,7 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 
 // Storable returns whether the remote sftp file is a regular file (not a directory, symbolic link, block device, character device, named pipe, etc.)
 func (o *Object) Storable() bool {
-	return o.mode.IsRegular()
+	return o.mode.IsRegular() || o.translatedLink
 }
 
 // objectReader represents a file open for reading on the SFTP server
@@ -2771,6 +2910,9 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 			}
 		}
 	}
+	if o.translatedLink {
+		return o.openLink(ctx, offset, limit)
+	}
 	c, err := o.fs.getSftpConnection(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("Open: %w", err)
@@ -2788,6 +2930,16 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	}
 	in = readers.NewLimitedReadCloser(o.fs.newObjectReader(sftpFile), limit)
 	return in, nil
+}
+
+// openLink returns the target of a translated link as its content
+func (o *Object) openLink(ctx context.Context, offset, limit int64) (io.ReadCloser, error) {
+	target, err := o.fs.readLink(ctx, o.path())
+	if err != nil {
+		return nil, fmt.Errorf("Open failed: %w", err)
+	}
+	offset = min(offset, int64(len(target)))
+	return readers.NewLimitedReadCloser(io.NopCloser(strings.NewReader(target[offset:])), limit), nil
 }
 
 type sizeReader struct {
@@ -2815,6 +2967,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	o.blake3sum = nil
 	o.xxh3sum = nil
 	o.xxh128sum = nil
+	if o.translatedLink {
+		return o.updateLink(ctx, in)
+	}
 	c, err := o.fs.getSftpConnection(ctx)
 	if err != nil {
 		return fmt.Errorf("Update: %w", err)
@@ -2878,6 +3033,40 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 	}
 
+	return nil
+}
+
+// updateLink makes a symlink at the path of a translated link whose
+// target is the content of in, replacing whatever file or symlink is
+// there
+func (o *Object) updateLink(ctx context.Context, in io.Reader) error {
+	// The target is buffered in memory, so stop reading just past the
+	// longest acceptable one rather than trust the source
+	target, err := io.ReadAll(io.LimitReader(in, maxLinkTargetSize+1))
+	if err != nil {
+		return fmt.Errorf("Update read link target failed: %w", err)
+	}
+	if len(target) > maxLinkTargetSize {
+		return fserrors.NoRetryError(errLinkTargetTooLong)
+	}
+	c, err := o.fs.getSftpConnection(ctx)
+	if err != nil {
+		return fmt.Errorf("Update: %w", err)
+	}
+	err = c.sftpClient.Remove(o.path())
+	if err != nil && !errors.Is(err, iofs.ErrNotExist) {
+		o.fs.putSftpConnection(&c, err)
+		return fmt.Errorf("Update failed to remove existing file: %w", err)
+	}
+	err = c.sftpClient.Symlink(string(target), o.path())
+	o.fs.putSftpConnection(&c, err)
+	if err != nil {
+		return fmt.Errorf("Update Symlink failed: %w", err)
+	}
+	err = o.stat(ctx)
+	if err != nil {
+		return fmt.Errorf("Update stat failed: %w", err)
+	}
 	return nil
 }
 

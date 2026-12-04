@@ -104,6 +104,9 @@ func (w *sftpWriterAt) Close() error {
 // The file is created and truncated once here, on a single connection, so the
 // pooled handles open O_WRONLY and never race to truncate each other's data.
 func (f *Fs) OpenWriterAt(ctx context.Context, remote string, size int64) (fs.WriterAtCloser, error) {
+	if f.newObject(remote).translatedLink {
+		return nil, errors.New("can't open a symlink for random writing")
+	}
 	err := f.mkParentDir(ctx, remote)
 	if err != nil {
 		return nil, fmt.Errorf("OpenWriterAt: %w", err)
